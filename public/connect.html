@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Connect Wallet — Mint Eligibility Bot</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 480px; margin: 60px auto; padding: 0 20px; color: #1a1a1a; }
+  button { background: #2081e2; color: white; border: none; padding: 14px 20px; border-radius: 8px; font-size: 16px; cursor: pointer; width: 100%; }
+  button:disabled { background: #999; cursor: default; }
+  #status { margin-top: 20px; font-size: 14px; color: #555; white-space: pre-wrap; }
+  .ok { color: #16794f; }
+  .err { color: #c22; }
+</style>
+</head>
+<body>
+  <h2>Connect your wallet</h2>
+  <p>This links your wallet to the Discord bot so it can check which OpenSea drops you're eligible to mint.
+     Your private key never leaves your wallet — you're only signing a message to prove ownership.</p>
+  <button id="connectBtn">Connect &amp; Sign</button>
+  <div id="status"></div>
+
+  <script>
+    const token = window.location.pathname.split("/").pop();
+    const statusEl = document.getElementById("status");
+    const btn = document.getElementById("connectBtn");
+
+    function setStatus(msg, cls) {
+      statusEl.textContent = msg;
+      statusEl.className = cls || "";
+    }
+
+    btn.addEventListener("click", async () => {
+      if (!window.ethereum) {
+        setStatus("No wallet extension found. Install MetaMask (or another injected wallet) and reload this page.", "err");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        setStatus("Requesting wallet connection...");
+        const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+        const address = accounts[0];
+
+        setStatus("Preparing sign-in message...");
+        const startRes = await fetch(`/api/connect/${token}/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ address }),
+        });
+        if (!startRes.ok) throw new Error((await startRes.json()).error || "failed to start");
+        const { message } = await startRes.json();
+
+        setStatus("Check your wallet — sign the message to prove ownership...");
+        const signature = await window.ethereum.request({
+          method: "personal_sign",
+          params: [message, address],
+        });
+
+        setStatus("Verifying signature with OpenSea...");
+        const verifyRes = await fetch(`/api/connect/${token}/verify`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ address, message, signature }),
+        });
+        if (!verifyRes.ok) throw new Error((await verifyRes.json()).error || "verification failed");
+
+        setStatus("✅ Wallet connected! You can close this tab and go back to Discord.", "ok");
+      } catch (err) {
+        console.error(err);
+        setStatus("Something went wrong: " + err.message, "err");
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

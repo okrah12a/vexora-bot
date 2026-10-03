@@ -1,0 +1,125 @@
+import express from "express";
+import fetch from "node-fetch";
+import path from "path";
+import { fileURLToPath } from "url";
+import {
+  getPendingConnect,
+  setPendingNonce,
+  deletePendingConnect,
+  upsertWalletAuth,
+} from "./db.js";
+import { getNonce, buildSiweMessage, completeConnection } from "./openseaAuth.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Render's free plan puts a web service to sleep after 15 minutes without incoming web traffic,
+// which would take the bot offline. Visiting our own public /health address every 10 minutes
+// counts as incoming traffic. This is a workaround, not something Render guarantees, so a free
+// uptime monitor pointed at the same address is a good second layer.
+function startKeepAlive() {
+  if (process.env.KEEP_ALIVE === "false") return;
+  const onRender = process.env.RENDER === "true"; // Render sets this automatically
+  if (!onRender && process.env.KEEP_ALIVE !== "true") return;
+
+  const base = process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_BASE_URL;
+  if (!base) {
+    console.warn("Keep-alive wanted but no public URL is known (set PUBLIC_BASE_URL). Skipping.");
+    return;
+  }
+  const url = `${base.replace(/\/+$/, "")}/health`;
+  const everyMs = 10 * 60 * 1000;
+  setInterval(async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) console.warn(`Keep-alive ping got HTTP ${res.status}`);
+    } catch (err) {
+      console.warn("Keep-alive ping failed:", err.message);
+    } finally {
+      clearTimeout(timer);
+    }
+  }, everyMs);
+  console.log(`Keep-alive: pinging ${url} every 10 minutes.`);
+}
+
+export function startWebServer() {
+  const app = express();
+  app.use(express.json());
+
+  // Tiny address for uptime monitors and the keep-alive ping. Reveals nothing.
+  app.get("/health", (req, res) => res.type("text").send("ok"));
+  app.use(express.static(path.join(__dirname, "..", "public")));
+
+  // Serves the connect page itself; the page reads the token from the URL client-side.
+  app.get("/connect/:token", (req, res) => {
+    const pending = getPendingConnect(req.params.token);
+    if (!pending || pending.expires_at < Date.now()) {
+      return res.status(410).send("This connect link has expired. Run /connect in Discord again.");
+    }
+    res.sendFile(path.join(__dirname, "..", "public", "connect.html"));
+  });
+
+  // Step A: browser has a wallet address, wants the exact message to sign.
+  app.post("/api/connect/:token/start", async (req, res) => {
+    try {
+      const pending = getPendingConnect(req.params.token);
+      if (!pending || pending.expires_at < Date.now()) {
+        return res.status(410).json({ error: "expired" });
+      }
+      const { address } = req.body;
+      if (!address) return res.status(400).json({ error: "address required" });
+
+      const nonce = await getNonce();
+      setPendingNonce(req.params.token, nonce);
+      const message = buildSiweMessage({ address, nonce });
+      res.json({ message });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "failed to prepare sign-in message" });
+    }
+  });
+
+  // Step B: browser posts back the signature produced by the user's wallet.
+  app.post("/api/connect/:token/verify", async (req, res) => {
+    try {
+      const pending = getPendingConnect(req.params.token);
+      if (!pending || pending.expires_at < Date.now()) {
+        return res.status(410).json({ error: "expired" });
+      }
+      const { address, message, signature } = req.body;
+      if (!address || !message || !signature) {
+        return res.status(400).json({ error: "address, message and signature required" });
+      }
+
+      const expiresInDays = Number(process.env.PAT_EXPIRES_IN_DAYS || 90);
+      const { pat, patExpiresAt, jwt, jwtExpiresAt } = await completeConnection({
+        address,
+        message,
+        signature,
+        expiresInDays,
+      });
+
+      upsertWalletAuth({
+        discordUserId: pending.discord_user_id,
+        address,
+        pat,
+        patExpiresAt,
+        jwt,
+        jwtExpiresAt,
+      });
+      deletePendingConnect(req.params.token);
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "verification failed — see bot logs" });
+    }
+  });
+
+  const port = process.env.PORT || 3000;
+  app.listen(port, () => {
+    console.log(`Connect web server listening on :${port}`);
+    startKeepAlive();
+  });
+}
