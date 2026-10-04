@@ -73,6 +73,9 @@ const ALLOWED_CHANNELS = (process.env.BOT_CHANNEL_IDS || "")
 const CHECKNOW_COOLDOWN_MS = 2 * 60 * 1000;
 const lastCheckNow = new Map(); // discord user id -> time of last /checknow
 
+// A connected wallet can be re-signed (renewed) once it has less than this long left.
+const RENEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 export async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_BOT_TOKEN);
   const route = process.env.DISCORD_GUILD_ID
@@ -111,6 +114,19 @@ export function createDiscordClient() {
     }
 
     if (interaction.commandName === "connect") {
+      // One wallet per person. Allow /connect again only when the existing connection is about
+      // to expire (so it can be renewed); the web server also refuses a different address.
+      const existing = getWalletsForUser(interaction.user.id);
+      const renewSoon = existing.some((w) => (w.pat_expires_at ?? 0) - Date.now() < RENEW_WINDOW_MS);
+      if (existing.length > 0 && !renewSoon) {
+        await interaction.reply({
+          content:
+            `You already have a wallet connected: \`${existing[0].address}\`.\n` +
+            `Only one wallet per person is allowed. To switch wallets, run \`/disconnect\` with that address first, then \`/connect\` again.`,
+          ephemeral: true,
+        });
+        return;
+      }
       const token = crypto.randomBytes(24).toString("hex");
       const expiresAt = Date.now() + 15 * 60 * 1000; // link is only valid 15 min
       createPendingConnect({ token, discordUserId: interaction.user.id, expiresAt });

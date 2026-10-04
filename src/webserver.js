@@ -7,6 +7,7 @@ import {
   setPendingNonce,
   deletePendingConnect,
   upsertWalletAuth,
+  getWalletsForUser,
 } from "./db.js";
 import { getNonce, buildSiweMessage, completeConnection } from "./openseaAuth.js";
 
@@ -43,6 +44,14 @@ function startKeepAlive() {
   console.log(`Keep-alive: pinging ${url} every 10 minutes.`);
 }
 
+// One wallet per Discord user. Signing in again with the SAME address (to renew) is fine;
+// a different address is refused until the user removes the old one with /disconnect.
+function hasDifferentWallet(discordUserId, address) {
+  const addr = String(address).toLowerCase();
+  return getWalletsForUser(discordUserId).some((w) => w.address !== addr);
+}
+const ONE_WALLET_MESSAGE = "You already have a different wallet connected. Run /disconnect in Discord first, then /connect again.";
+
 export function startWebServer() {
   const app = express();
   app.use(express.json());
@@ -69,6 +78,9 @@ export function startWebServer() {
       }
       const { address } = req.body;
       if (!address) return res.status(400).json({ error: "address required" });
+      if (hasDifferentWallet(pending.discord_user_id, address)) {
+        return res.status(409).json({ error: ONE_WALLET_MESSAGE });
+      }
 
       const nonce = await getNonce();
       setPendingNonce(req.params.token, nonce);
@@ -90,6 +102,9 @@ export function startWebServer() {
       const { address, message, signature } = req.body;
       if (!address || !message || !signature) {
         return res.status(400).json({ error: "address, message and signature required" });
+      }
+      if (hasDifferentWallet(pending.discord_user_id, address)) {
+        return res.status(409).json({ error: ONE_WALLET_MESSAGE });
       }
 
       const expiresInDays = Number(process.env.PAT_EXPIRES_IN_DAYS || 90);
