@@ -58,8 +58,7 @@ const commands = [
 ].map((c) => c.toJSON());
 
 // Commands only the bot owner (OWNER_ID in the environment) may run.
-// Add "trackdrop" and "untrackdrop" here too if you want those to be yours only.
-const OWNER_ONLY = new Set(["debugdrops", "checkslug"]);
+const OWNER_ONLY = new Set(["debugdrops", "checkslug", "trackdrop", "untrackdrop"]);
 
 // /checknow is open to everyone but only checks the caller's own wallets, and each person must
 // wait this long between uses so nobody can hammer the shared OpenSea API key.
