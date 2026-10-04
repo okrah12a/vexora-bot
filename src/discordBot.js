@@ -57,6 +57,15 @@ const commands = [
     .setDescription("List the collections you're manually tracking"),
 ].map((c) => c.toJSON());
 
+// Commands only the bot owner (OWNER_ID in the environment) may run.
+// Add "trackdrop" and "untrackdrop" here too if you want those to be yours only.
+const OWNER_ONLY = new Set(["debugdrops", "checkslug"]);
+
+// /checknow is open to everyone but only checks the caller's own wallets, and each person must
+// wait this long between uses so nobody can hammer the shared OpenSea API key.
+const CHECKNOW_COOLDOWN_MS = 2 * 60 * 1000;
+const lastCheckNow = new Map(); // discord user id -> time of last /checknow
+
 export async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_BOT_TOKEN);
   const route = process.env.DISCORD_GUILD_ID
@@ -77,6 +86,11 @@ export function createDiscordClient() {
 
   client.on("interactionCreate", async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
+
+    if (OWNER_ONLY.has(interaction.commandName) && interaction.user.id !== process.env.OWNER_ID) {
+      await interaction.reply({ content: "That command is only available to the bot owner.", ephemeral: true });
+      return;
+    }
 
     if (interaction.commandName === "connect") {
       const token = crypto.randomBytes(24).toString("hex");
@@ -123,12 +137,22 @@ export function createDiscordClient() {
       return;
     }
     if (interaction.commandName === "checknow") {
+      if (getWalletsForUser(interaction.user.id).length === 0) {
+        await interaction.reply({ content: "You haven't connected any wallets yet. Run `/connect` first.", ephemeral: true });
+        return;
+      }
+      const waitMs = (lastCheckNow.get(interaction.user.id) ?? 0) + CHECKNOW_COOLDOWN_MS - Date.now();
+      if (waitMs > 0) {
+        await interaction.reply({ content: `Please wait ${Math.ceil(waitMs / 1000)}s before running /checknow again.`, ephemeral: true });
+        return;
+      }
+      lastCheckNow.set(interaction.user.id, Date.now());
       await interaction.reply({
-        content: "Running an eligibility check now — you'll get a DM (with the mint link) for anything you're eligible for. Check the bot's terminal too if you don't see anything.",
+        content: "Running an eligibility check on your wallet(s) now — you'll get a DM listing everything you're eligible for today. Make sure your DMs are open.",
         ephemeral: true,
       });
       try {
-        const result = await collectEligibleStages(client, { onlyWithinMinutesOf30: false, manual: true });
+        const result = await collectEligibleStages(client, { onlyWithinMinutesOf30: false, manual: true, discordUserId: interaction.user.id });
         if (result?.skipped) {
           await interaction.followUp({
             content: "⏳ A check was already running (likely the automatic 5-minute reminder cycle) — this run was skipped so it wouldn't compete with that one for OpenSea's rate limit. Try again in a minute or two.",

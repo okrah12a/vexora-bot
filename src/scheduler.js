@@ -280,14 +280,16 @@ export function isCheckRunning() {
 
 // manual: true is for the /checknow command. It lists every eligible mint for today in one
 // DM, even ones the bot already told you about, and doesn't touch the "already notified" record.
-export async function collectEligibleStages(client, { onlyWithinMinutesOf30 = false, manual = false } = {}) {
+// discordUserId (optional): when given, only that user's wallets are checked. /checknow uses
+// this so each person only triggers a check of their own wallets.
+export async function collectEligibleStages(client, { onlyWithinMinutesOf30 = false, manual = false, discordUserId = null } = {}) {
   if (isRunning) {
     console.warn("collectEligibleStages skipped — a previous run is still in progress.");
     return { skipped: true };
   }
   isRunning = true;
   try {
-    return await runEligibilityCheck(client, { onlyWithinMinutesOf30, manual });
+    return await runEligibilityCheck(client, { onlyWithinMinutesOf30, manual, discordUserId });
   } finally {
     isRunning = false;
   }
@@ -306,8 +308,8 @@ async function mapWithConcurrency(items, concurrency, fn) {
   await Promise.all(workers);
 }
 
-async function runEligibilityCheck(client, { onlyWithinMinutesOf30 = false, manual = false } = {}) {
-  const wallets = getAllWallets();
+async function runEligibilityCheck(client, { onlyWithinMinutesOf30 = false, manual = false, discordUserId = null } = {}) {
+  const wallets = getAllWallets().filter((w) => !discordUserId || w.discord_user_id === discordUserId);
   if (wallets.length === 0) return;
 
   stageDetailsCache.clear(); // fresh cache each run
