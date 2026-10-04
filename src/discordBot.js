@@ -118,7 +118,8 @@ export function createDiscordClient() {
       // to expire (so it can be renewed); the web server also refuses a different address.
       const existing = getWalletsForUser(interaction.user.id);
       const renewSoon = existing.some((w) => (w.pat_expires_at ?? 0) - Date.now() < RENEW_WINDOW_MS);
-      if (existing.length > 0 && !renewSoon) {
+      const isOwner = process.env.OWNER_ID && interaction.user.id === process.env.OWNER_ID; // owner may connect several wallets
+      if (existing.length > 0 && !renewSoon && !isOwner) {
         await interaction.reply({
           content:
             `You already have a wallet connected: \`${existing[0].address}\`.\n` +

@@ -46,7 +46,9 @@ function startKeepAlive() {
 
 // One wallet per Discord user. Signing in again with the SAME address (to renew) is fine;
 // a different address is refused until the user removes the old one with /disconnect.
+// The bot owner (OWNER_ID in the environment) is exempt and may connect several wallets.
 function hasDifferentWallet(discordUserId, address) {
+  if (process.env.OWNER_ID && discordUserId === process.env.OWNER_ID) return false;
   const addr = String(address).toLowerCase();
   return getWalletsForUser(discordUserId).some((w) => w.address !== addr);
 }

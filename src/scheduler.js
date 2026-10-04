@@ -599,7 +599,60 @@ async function runEligibilityCheck(client, { onlyWithinMinutesOf30 = false, manu
   console.log(`Run finished in ${((Date.now() - runStart) / 1000).toFixed(1)}s.`);
 }
 
+// --- connection expiry warnings ---
+// A wallet connection (the stored OpenSea login) lasts about 90 days. DM each user a heads-up
+// 7 days before it ends, again 1 day before, and once when it has ended, so checks never stop
+// silently. Each warning is sent once per expiry date (markNotified), so restarts don't repeat
+// it, and after a renewal (new expiry date) the cycle starts again.
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function sendExpiryWarnings(client) {
+  const now = Date.now();
+  for (const wallet of getAllWallets()) {
+    const expiresAt = wallet.pat_expires_at;
+    if (!expiresAt) continue;
+    const msLeft = expiresAt - now;
+
+    let kind = null;
+    let text = null;
+    const short = `${wallet.address.slice(0, 6)}...${wallet.address.slice(-4)}`;
+    if (msLeft <= 0) {
+      kind = "expired";
+      text =
+        `⚠️ Your wallet connection for \`${short}\` has expired, so the bot can no longer check your mint eligibility.\n` +
+        `Run \`/connect\` in the bot's commands channel and sign in again to turn it back on.`;
+    } else if (msLeft <= DAY_MS) {
+      kind = "expiry-1d";
+      text =
+        `⏰ Your wallet connection for \`${short}\` expires in less than a day.\n` +
+        `Run \`/connect\` in the bot's commands channel and sign in with the same wallet to renew it for another ${Number(process.env.PAT_EXPIRES_IN_DAYS || 90)} days.`;
+    } else if (msLeft <= 7 * DAY_MS) {
+      const days = Math.ceil(msLeft / DAY_MS);
+      kind = "expiry-7d";
+      text =
+        `⏰ Your wallet connection for \`${short}\` expires in about ${days} day${days === 1 ? "" : "s"}.\n` +
+        `Run \`/connect\` in the bot's commands channel and sign in with the same wallet to renew it. Until it's renewed, the bot stops checking this wallet once it expires.`;
+    }
+    if (!kind) continue;
+
+    const key = { walletId: wallet.id, dropSlug: "_connection", stageId: String(expiresAt), kind };
+    if (hasNotified(key)) continue;
+    try {
+      await sendDirectMessage(client, wallet.discord_user_id, text);
+      markNotified(key);
+      console.log(`Expiry warning (${kind}) sent for wallet ${wallet.address} (user ${wallet.discord_user_id}).`);
+    } catch (err) {
+      console.error(`Expiry warning failed for wallet ${wallet.address}:`, err.message);
+    }
+  }
+}
+
 export function startScheduler(client) {
+  // Connection expiry warnings: every day at 09:00 in the bot's timezone, plus once shortly
+  // after each start (covers restarts and redeploys; already-sent warnings are not repeated).
+  cron.schedule("0 9 * * *", () => sendExpiryWarnings(client).catch(console.error), { timezone: TIMEZONE });
+  setTimeout(() => sendExpiryWarnings(client).catch(console.error), 2 * 60 * 1000);
+
   // Midnight summary
   cron.schedule(
     "0 0 * * *",
