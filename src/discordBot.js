@@ -60,6 +60,14 @@ const commands = [
 // Commands only the bot owner (OWNER_ID in the environment) may run.
 const OWNER_ONLY = new Set(["debugdrops", "checkslug", "trackdrop", "untrackdrop"]);
 
+// Optional: BOT_CHANNEL_IDS in the environment (one channel ID, or several separated by commas)
+// limits every command to those channels. The owner (OWNER_ID) can still use commands anywhere.
+// If the variable is empty or missing, commands work in any channel.
+const ALLOWED_CHANNELS = (process.env.BOT_CHANNEL_IDS || "")
+  .split(",")
+  .map((id) => id.trim())
+  .filter(Boolean);
+
 // /checknow is open to everyone but only checks the caller's own wallets, and each person must
 // wait this long between uses so nobody can hammer the shared OpenSea API key.
 const CHECKNOW_COOLDOWN_MS = 2 * 60 * 1000;
@@ -88,6 +96,17 @@ export function createDiscordClient() {
 
     if (OWNER_ONLY.has(interaction.commandName) && interaction.user.id !== process.env.OWNER_ID) {
       await interaction.reply({ content: "That command is only available to the bot owner.", ephemeral: true });
+      return;
+    }
+
+    if (
+      ALLOWED_CHANNELS.length > 0 &&
+      !ALLOWED_CHANNELS.includes(interaction.channelId) &&
+      interaction.user.id !== process.env.OWNER_ID
+    ) {
+      const here = interaction.guild ? ALLOWED_CHANNELS.filter((id) => interaction.guild.channels.cache.has(id)) : [];
+      const where = here.length ? here.map((id) => `<#${id}>`).join(" or ") : "the bot's channel";
+      await interaction.reply({ content: `Please use the bot's commands in ${where}.`, ephemeral: true });
       return;
     }
 
