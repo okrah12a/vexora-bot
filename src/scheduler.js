@@ -647,16 +647,32 @@ async function sendExpiryWarnings(client) {
   }
 }
 
+async function runMidnightSummary(client) {
+  console.log("[scheduler] midnight summary starting");
+  const maxAttempts = 10;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const result = await collectEligibleStages(client, { onlyWithinMinutesOf30: false });
+    if (!result?.skipped) {
+      console.log("[scheduler] midnight summary done");
+      return;
+    }
+    console.warn(`[scheduler] midnight summary skipped (another run in progress), retry ${attempt}/${maxAttempts} in 60s`);
+    await sleep(60 * 1000);
+  }
+  console.error("[scheduler] midnight summary gave up after 10 attempts");
+}
+
 export function startScheduler(client) {
   // Connection expiry warnings: every day at 09:00 in the bot's timezone, plus once shortly
   // after each start (covers restarts and redeploys; already-sent warnings are not repeated).
   cron.schedule("0 9 * * *", () => sendExpiryWarnings(client).catch(console.error), { timezone: TIMEZONE });
   setTimeout(() => sendExpiryWarnings(client).catch(console.error), 2 * 60 * 1000);
 
-  // Midnight summary
+  // Midnight summary. If another check is still running when midnight arrives (for example the
+  // 5-minute reminder run), the summary is retried every minute instead of being dropped.
   cron.schedule(
     "0 0 * * *",
-    () => collectEligibleStages(client, { onlyWithinMinutesOf30: false }).catch(console.error),
+    () => runMidnightSummary(client).catch(console.error),
     { timezone: TIMEZONE }
   );
 
