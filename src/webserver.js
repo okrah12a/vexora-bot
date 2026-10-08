@@ -60,6 +60,13 @@ export function startWebServer() {
 
   // Tiny address for uptime monitors and the keep-alive ping. Reveals nothing.
   app.get("/health", (req, res) => res.type("text").send("ok"));
+
+  // Short, shareable install link: sends visitors to Discord's "Add App" screen for this bot.
+  app.get("/add", (req, res) => {
+    const clientId = process.env.DISCORD_CLIENT_ID;
+    if (!clientId) return res.status(500).type("text").send("Install link is not configured yet.");
+    res.redirect(302, `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}`);
+  });
   app.use(express.static(path.join(__dirname, "..", "public")));
 
   // Serves the connect page itself; the page reads the token from the URL client-side.
