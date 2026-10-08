@@ -5,12 +5,19 @@ import {
   Routes,
   SlashCommandBuilder,
   EmbedBuilder,
+  ApplicationIntegrationType,
+  InteractionContextType,
 } from "discord.js";
 import crypto from "crypto";
 import { createPendingConnect, getWalletsForUser, removeWallet, addTrackedDrop, removeTrackedDrop, getTrackedDrops, getTrackedDropsForUser, getDiscoveredDrops } from "./db.js";
 import { listAllCandidateDrops, getDropBySlug, getDropEligibility } from "./openseaDrops.js";
 import { collectEligibleStages, ensureFreshJwt } from "./scheduler.js";
 import { getWatcherStatus } from "./watcher.js";
+
+// These commands can be used by anyone who installs the app to their own account: in DMs with the bot,
+// in group chats, and in any server (even ones the bot was never added to).
+// Every other command stays limited to servers where the bot was added.
+const WORKS_EVERYWHERE = new Set(["connect", "mywallets", "disconnect", "checknow"]);
 
 const commands = [
   new SlashCommandBuilder()
@@ -55,7 +62,18 @@ const commands = [
   new SlashCommandBuilder()
     .setName("mytracked")
     .setDescription("List the collections you're manually tracking"),
-].map((c) => c.toJSON());
+].map((c) => {
+  if (WORKS_EVERYWHERE.has(c.name)) {
+    return c
+      .setIntegrationTypes(ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall)
+      .setContexts(InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel)
+      .toJSON();
+  }
+  return c
+    .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
+    .setContexts(InteractionContextType.Guild)
+    .toJSON();
+});
 
 // Commands only the bot owner (OWNER_ID in the environment) may run.
 const OWNER_ONLY = new Set(["debugdrops", "checkslug", "trackdrop", "untrackdrop"]);
@@ -78,10 +96,15 @@ const RENEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_BOT_TOKEN);
-  const route = process.env.DISCORD_GUILD_ID
-    ? Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, process.env.DISCORD_GUILD_ID)
-    : Routes.applicationCommands(process.env.DISCORD_CLIENT_ID);
-  await rest.put(route, { body: commands });
+  // Always register globally: user-installed apps only see global commands.
+  await rest.put(Routes.applicationCommands(process.env.DISCORD_CLIENT_ID), { body: commands });
+  // Remove the old server-only copies so commands don't show up twice in your test server.
+  if (process.env.DISCORD_GUILD_ID) {
+    await rest.put(
+      Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, process.env.DISCORD_GUILD_ID),
+      { body: [] }
+    );
+  }
 }
 
 export function createDiscordClient() {
@@ -102,7 +125,9 @@ export function createDiscordClient() {
       return;
     }
 
+    // Only applies inside servers where the bot was added. DMs and user-installed use are never restricted.
     if (
+      interaction.guild &&
       ALLOWED_CHANNELS.length > 0 &&
       !ALLOWED_CHANNELS.includes(interaction.channelId) &&
       interaction.user.id !== process.env.OWNER_ID
