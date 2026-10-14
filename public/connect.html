@@ -3,74 +3,114 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Connect Wallet — Mint Eligibility Bot</title>
+<title>Connect wallet — Vexora</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 480px; margin: 60px auto; padding: 0 20px; color: #1a1a1a; }
-  button { background: #2081e2; color: white; border: none; padding: 14px 20px; border-radius: 8px; font-size: 16px; cursor: pointer; width: 100%; }
-  button:disabled { background: #999; cursor: default; }
-  #status { margin-top: 20px; font-size: 14px; color: #555; white-space: pre-wrap; }
-  .ok { color: #16794f; }
-  .err { color: #c22; }
+  :root { --bg:#f5f6fb; --card:#fff; --ink:#1c2135; --muted:#5b6380; --line:#d9deee; --accent:#4f46e5; --ok:#16794f; --err:#c22; --soft:#eef0fa; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12162a; --card:#1c2138; --ink:#e8ebf8; --muted:#9aa3c4; --line:#2b3250; --accent:#7b78ff; --ok:#6fd6a0; --err:#ff8a7a; --soft:#161b30; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:480px; margin:0 auto; padding:32px 18px 60px; }
+  .brand { font-weight:700; color:var(--accent); letter-spacing:.02em; margin:0 0 4px; }
+  h1 { font-size:1.5rem; margin:0 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin:0 0 14px; }
+  .card h2 { font-size:1rem; margin:0 0 6px; }
+  .card p, .card li { color:var(--muted); font-size:.93rem; margin:4px 0; }
+  .card ul { margin:6px 0 0; padding-left:18px; }
+  button { background:var(--accent); color:#fff; border:none; padding:14px 20px; border-radius:10px; font-size:16px; font-weight:600; cursor:pointer; width:100%; }
+  button:disabled { opacity:.55; cursor:default; }
+  #status { margin-top:16px; font-size:.93rem; color:var(--muted); white-space:pre-wrap; }
+  #preview { display:none; margin-top:16px; }
+  #preview pre { background:var(--soft); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:12px/1.5 ui-monospace,Menlo,monospace; white-space:pre-wrap; word-break:break-word; margin:6px 0 0; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  .fine { color:var(--muted); font-size:.82rem; margin-top:20px; }
 </style>
 </head>
 <body>
-  <h2>Connect your wallet</h2>
-  <p>This links your wallet to the Discord bot so it can check which OpenSea drops you're eligible to mint.
-     Your private key never leaves your wallet — you're only signing a message to prove ownership.</p>
+<main>
+  <p class="brand">Vexora</p>
+  <h1>Connect your wallet</h1>
+
+  <div class="card">
+    <h2>What this does</h2>
+    <p>Links your wallet to the Vexora Discord bot, so it can message you about the NFT drops you're eligible to mint today.</p>
+  </div>
+
+  <div class="card">
+    <h2>What you'll be asked to sign</h2>
+    <ul>
+      <li>A plain sign-in message to prove the wallet is yours.</li>
+      <li>It can't send a transaction, approve a token, or move any funds.</li>
+      <li>Your private key and seed phrase never leave your wallet. Never enter them anywhere.</li>
+    </ul>
+  </div>
+
   <button id="connectBtn">Connect &amp; Sign</button>
   <div id="status"></div>
 
-  <script>
-    const token = window.location.pathname.split("/").pop();
-    const statusEl = document.getElementById("status");
-    const btn = document.getElementById("connectBtn");
+  <div id="preview">
+    <strong>The message you are signing</strong>
+    <pre id="messageText"></pre>
+  </div>
 
-    function setStatus(msg, cls) {
-      statusEl.textContent = msg;
-      statusEl.className = cls || "";
+  <p class="fine">On a phone, open this page inside your wallet app's built-in browser. To remove your wallet later, run /disconnect in Discord. Vexora is an independent Discord bot and is not affiliated with any NFT marketplace.</p>
+</main>
+
+<script>
+  const token = window.location.pathname.split("/").pop();
+  const statusEl = document.getElementById("status");
+  const btn = document.getElementById("connectBtn");
+  const previewEl = document.getElementById("preview");
+  const messageEl = document.getElementById("messageText");
+
+  function setStatus(msg, cls) {
+    statusEl.textContent = msg;
+    statusEl.className = cls || "";
+  }
+
+  btn.addEventListener("click", async () => {
+    if (!window.ethereum) {
+      setStatus("No wallet found. Install a wallet such as MetaMask, or open this page in your wallet app's browser, then reload.", "err");
+      return;
     }
+    btn.disabled = true;
+    try {
+      setStatus("Requesting wallet connection...");
+      const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+      const address = accounts[0];
 
-    btn.addEventListener("click", async () => {
-      if (!window.ethereum) {
-        setStatus("No wallet extension found. Install MetaMask (or another injected wallet) and reload this page.", "err");
-        return;
-      }
-      btn.disabled = true;
-      try {
-        setStatus("Requesting wallet connection...");
-        const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
-        const address = accounts[0];
+      setStatus("Preparing sign-in message...");
+      const startRes = await fetch(`/api/connect/${token}/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      if (!startRes.ok) throw new Error((await startRes.json()).error || "failed to start");
+      const { message } = await startRes.json();
 
-        setStatus("Preparing sign-in message...");
-        const startRes = await fetch(`/api/connect/${token}/start`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ address }),
-        });
-        if (!startRes.ok) throw new Error((await startRes.json()).error || "failed to start");
-        const { message } = await startRes.json();
+      messageEl.textContent = message;
+      previewEl.style.display = "block";
 
-        setStatus("Check your wallet — sign the message to prove ownership...");
-        const signature = await window.ethereum.request({
-          method: "personal_sign",
-          params: [message, address],
-        });
+      setStatus("Check your wallet and sign the message to prove ownership...");
+      const signature = await window.ethereum.request({
+        method: "personal_sign",
+        params: [message, address],
+      });
 
-        setStatus("Verifying signature with OpenSea...");
-        const verifyRes = await fetch(`/api/connect/${token}/verify`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ address, message, signature }),
-        });
-        if (!verifyRes.ok) throw new Error((await verifyRes.json()).error || "verification failed");
+      setStatus("Verifying your signature...");
+      const verifyRes = await fetch(`/api/connect/${token}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address, message, signature }),
+      });
+      if (!verifyRes.ok) throw new Error((await verifyRes.json()).error || "verification failed");
 
-        setStatus("✅ Wallet connected! You can close this tab and go back to Discord.", "ok");
-      } catch (err) {
-        console.error(err);
-        setStatus("Something went wrong: " + err.message, "err");
-        btn.disabled = false;
-      }
-    });
-  </script>
+      setStatus("✅ Wallet connected! You can close this tab and go back to Discord.", "ok");
+    } catch (err) {
+      console.error(err);
+      setStatus("Something went wrong: " + err.message, "err");
+      btn.disabled = false;
+    }
+  });
+</script>
 </body>
 </html>
