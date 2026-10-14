@@ -9,7 +9,7 @@ import {
   InteractionContextType,
 } from "discord.js";
 import crypto from "crypto";
-import { createPendingConnect, getWalletsForUser, removeWallet, addTrackedDrop, removeTrackedDrop, getTrackedDrops, getTrackedDropsForUser, getDiscoveredDrops } from "./db.js";
+import { recordUserActivity, createPendingConnect, getWalletsForUser, removeWallet, addTrackedDrop, removeTrackedDrop, getTrackedDrops, getTrackedDropsForUser, getDiscoveredDrops } from "./db.js";
 import { listAllCandidateDrops, getDropBySlug, getDropEligibility } from "./openseaDrops.js";
 import { collectEligibleStages, ensureFreshJwt } from "./scheduler.js";
 import { getWatcherStatus } from "./watcher.js";
@@ -119,6 +119,24 @@ export function createDiscordClient() {
 
   client.on("interactionCreate", async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
+
+    // Remember who used the bot and from where (DM, server, group chat) for the admin page.
+    try {
+      const owners = interaction.authorizingIntegrationOwners || {};
+      recordUserActivity({
+        userId: interaction.user.id,
+        username: interaction.user.username,
+        globalName: interaction.user.globalName ?? null,
+        command: interaction.commandName,
+        context: interaction.context ?? (interaction.guildId ? 0 : 1),
+        guildId: interaction.guildId ?? null,
+        guildName: interaction.guild?.name ?? null,
+        guildInstall: owners[ApplicationIntegrationType.GuildInstall] != null,
+        userInstall: owners[ApplicationIntegrationType.UserInstall] != null,
+      });
+    } catch (err) {
+      console.warn("Could not record user activity:", err.message);
+    }
 
     if (OWNER_ONLY.has(interaction.commandName) && interaction.user.id !== process.env.OWNER_ID) {
       await interaction.reply({ content: "That command is only available to the bot owner.", ephemeral: true });

@@ -1,8 +1,8 @@
 import crypto from "crypto";
 import util from "util";
 import fetch from "node-fetch";
-import { getAdminSnapshot } from "./db.js";
-import { isCheckRunning } from "./scheduler.js";
+import { getAdminSnapshot, setResolvedNames } from "./db.js";
+import { getSchedulerStatus } from "./scheduler.js";
 
 // Owner-only admin page at /admin. Login is "Log in with Discord"; only the Discord account
 // whose ID equals OWNER_ID gets in. Read-only: it never shows or touches anyone's OpenSea tokens.
@@ -99,6 +99,15 @@ const esc = (v) =>
 const fmtDate = (ts) =>
   ts ? new Date(ts).toLocaleString("en-GB", { timeZone: TIMEZONE, dateStyle: "medium", timeStyle: "short" }) : "never";
 
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
 function fmtDuration(sec) {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -107,19 +116,31 @@ function fmtDuration(sec) {
 }
 
 const shortAddr = (a) => `${a.slice(0, 6)}...${a.slice(-4)}`;
+const CONTEXT_NAMES = { 0: "Server", 1: "DM", 2: "Group chat" };
 
 const PAGE_STYLE = `
-:root{--bg:#f2f4fa;--card:#fff;--ink:#1c2135;--muted:#5b6380;--line:#d9deee;--accent:#5865f2;--bad:#c0392b;--ok:#1f7a4d}
-@media (prefers-color-scheme:dark){:root{--bg:#161a2b;--card:#1e2338;--ink:#e8ebf8;--muted:#9aa3c4;--line:#2d3452;--accent:#7b86ff;--bad:#ff8a7a;--ok:#6fd6a0}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:900px;margin:0 auto;padding:24px 16px 60px}h1{font-size:1.5rem;margin:0 0 4px}h2{font-size:1.05rem;margin:28px 0 8px}
-.sub{color:var(--muted);margin:0 0 18px}.sub a{color:var(--accent)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.card b{display:block;font-size:1.4rem}.card span{color:var(--muted);font-size:.85rem}
-.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
-table{width:100%;border-collapse:collapse;font-size:.9rem}th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
-td.msg{white-space:normal;word-break:break-word;font-family:ui-monospace,Menlo,monospace;font-size:.8rem}
-tr:last-child td{border-bottom:0}.bad{color:var(--bad)}.ok{color:var(--ok)}.empty{padding:14px;color:var(--muted)}
+:root{--bg:#f2f4fa;--card:#fff;--ink:#1c2135;--muted:#5b6380;--line:#d9deee;--accent:#5865f2;--bad:#c0392b;--warn:#a86400;--ok:#1f7a4d;--soft:#eef0fa}
+@media (prefers-color-scheme:dark){:root{--bg:#12162a;--card:#1c2138;--ink:#e8ebf8;--muted:#9aa3c4;--line:#2b3250;--accent:#7b86ff;--bad:#ff8a7a;--warn:#f0b35a;--ok:#6fd6a0;--soft:#161b30}}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:860px;margin:0 auto;padding:18px 14px 70px}h1{font-size:1.45rem;margin:0}h2{font-size:1.05rem;margin:30px 0 4px}
+.sub{color:var(--muted);margin:2px 0 14px;font-size:.88rem}.sub a,.note a{color:var(--accent)}.note{color:var(--muted);font-size:.84rem;margin:0 0 10px}
+.banner{border-radius:12px;padding:12px 14px;margin:0 0 16px;border:1px solid var(--line);background:var(--card)}
+.banner b{display:block;font-size:1.02rem}.banner ul{margin:6px 0 0;padding-left:18px;font-size:.9rem}
+.banner.ok{border-left:6px solid var(--ok)}.banner.warn{border-left:6px solid var(--warn)}.banner.bad{border-left:6px solid var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:9px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:11px 13px}.tile b{display:block;font-size:1.3rem;line-height:1.25;word-break:break-word}.tile span{color:var(--muted);font-size:.8rem}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:9px 14px;border-bottom:1px solid var(--line);font-size:.9rem}.kv:last-child{border-bottom:0}.kv span:first-child{color:var(--muted)}.kv span:last-child{text-align:right;word-break:break-word}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.86rem}th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-weight:600}tr:last-child td{border-bottom:0}
+td.msg{white-space:normal;word-break:break-word;font:.78rem ui-monospace,Menlo,monospace;min-width:200px}
+.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}.muted{color:var(--muted)}.empty{padding:14px;color:var(--muted);font-size:.9rem}
+.bar{display:flex;gap:8px;margin:8px 0}.bar input{flex:1;min-width:0;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px}.chips button{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:6px 12px;font:inherit;font-size:.84rem;cursor:pointer}.chips button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.user{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 10px}
+.user .top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.user .name{font-weight:700;font-size:1rem;word-break:break-word}.user .id{color:var(--muted);font-size:.78rem;font-family:ui-monospace,Menlo,monospace}
+.badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:.76rem;font-weight:600;background:var(--soft);border:1px solid var(--line);white-space:nowrap}
+.badge.ok{color:var(--ok)}.badge.warn{color:var(--warn)}.badge.bad{color:var(--bad)}
+.user .rows{margin-top:8px;border-top:1px solid var(--line);padding-top:4px}
 .btn{display:inline-block;background:var(--accent);color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600}
 `;
 
@@ -127,61 +148,248 @@ function shell(title, inner) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)}</title><style>${PAGE_STYLE}</style></head><body><main>${inner}</main></body></html>`;
 }
 
-function renderDashboard() {
-  const snap = getAdminSnapshot();
-  const now = Date.now();
-  const wallets = [...snap.wallets].sort((a, b) => (a.pat_expires_at ?? Infinity) - (b.pat_expires_at ?? Infinity));
-  const expired = wallets.filter((w) => w.pat_expires_at && w.pat_expires_at < now).length;
-  const soon = wallets.filter((w) => w.pat_expires_at && w.pat_expires_at >= now && w.pat_expires_at - now <= 7 * DAY_MS).length;
-  const users = new Set(wallets.map((w) => w.discord_user_id)).size;
-  const running = isCheckRunning();
+const tile = (value, label, cls = "") => `<div class="tile"><b class="${cls}">${esc(value)}</b><span>${esc(label)}</span></div>`;
+const kv = (rows) => `<div class="panel">${rows.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><span>${v}</span></div>`).join("")}</div>`;
+const table = (heads, rows, empty) =>
+  rows.length
+    ? `<div class="panel wrap"><table><tr>${heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr>${rows.join("")}</table></div>`
+    : `<div class="panel"><div class="empty">${esc(empty)}</div></div>`;
 
-  const stat = (value, label, cls = "") => `<div class="card"><b class="${cls}">${esc(value)}</b><span>${esc(label)}</span></div>`;
-
-  const userRows = wallets
-    .map((w) => {
-      let status = '<span class="ok">Active</span>';
-      if (!w.pat_expires_at) status = "No expiry";
-      else if (w.pat_expires_at < now) status = '<span class="bad">Expired</span>';
-      else {
-        const days = Math.ceil((w.pat_expires_at - now) / DAY_MS);
-        status = days <= 7 ? `<span class="bad">${days}d left</span>` : `${days}d left`;
+// Looks up usernames for people who haven't run a command since tracking began.
+async function resolveNames(client, snap) {
+  if (!client || !client.isReady?.()) return;
+  const ids = new Set([...snap.wallets.map((w) => w.discord_user_id), ...Object.keys(snap.userActivity)]);
+  const missing = [...ids].filter((id) => !snap.userActivity[id]?.username).slice(0, 30);
+  const found = [];
+  await Promise.all(
+    missing.map(async (id) => {
+      try {
+        const u = await client.users.fetch(id);
+        found.push({ id, username: u.username, globalName: u.globalName ?? null });
+      } catch {
+        /* user not reachable; leave blank */
       }
-      return `<tr><td>${esc(w.discord_user_id)}</td><td>${esc(shortAddr(w.address))}</td><td>${esc(fmtDate(w.created_at))}</td><td>${esc(fmtDate(w.pat_expires_at))}</td><td>${status}</td></tr>`;
     })
-    .join("");
+  );
+  if (found.length) {
+    setResolvedNames(found);
+    for (const f of found) snap.userActivity[f.id] = { ...(snap.userActivity[f.id] || {}), username: f.username, globalName: f.globalName };
+  }
+}
 
-  const problemRows = [...recent]
-    .reverse()
-    .map((r) => `<tr><td>${esc(fmtDate(r.t))}</td><td class="${r.level === "error" ? "bad" : ""}">${esc(r.level)}</td><td class="msg">${esc(r.text)}</td></tr>`)
-    .join("");
+function whereUsed(a) {
+  if (!a || !a.lastSeenAt) return { text: "No activity recorded yet", kind: "none" };
+  if (a.lastContext === 1) return { text: "DM with the bot", kind: "dm" };
+  if (a.lastContext === 2) return { text: "Group chat", kind: "group" };
+  if (a.lastGuildName) return { text: `Server: ${a.lastGuildName}`, kind: "server" };
+  return { text: a.lastInstall === "account" ? "A server the bot isn't in" : "A server", kind: "server" };
+}
+
+function buildUsers(snap) {
+  const now = Date.now();
+  const map = new Map();
+  for (const w of snap.wallets) {
+    if (!map.has(w.discord_user_id)) map.set(w.discord_user_id, { id: w.discord_user_id, wallets: [] });
+    map.get(w.discord_user_id).wallets.push(w);
+  }
+  for (const id of Object.keys(snap.userActivity)) if (!map.has(id)) map.set(id, { id, wallets: [] });
+  const users = [...map.values()].map((u) => {
+    const a = snap.userActivity[u.id] || {};
+    const expiries = u.wallets.map((w) => w.pat_expires_at).filter(Boolean);
+    let state = "nowallet";
+    if (u.wallets.length) {
+      state = "active";
+      if (expiries.some((e) => e < now)) state = "expired";
+      else if (expiries.some((e) => e - now <= 7 * DAY_MS)) state = "expiring";
+    }
+    return { ...u, a, state, where: whereUsed(a) };
+  });
+  users.sort((x, y) => (y.a.lastSeenAt || 0) - (x.a.lastSeenAt || 0));
+  return users;
+}
+
+function userCard(u) {
+  const now = Date.now();
+  const a = u.a;
+  const display = a.globalName && a.globalName !== a.username ? `${a.globalName} (@${a.username})` : a.username ? `@${a.username}` : "Unknown user";
+  const badge =
+    u.state === "active" ? '<span class="badge ok">Connected</span>'
+    : u.state === "expiring" ? '<span class="badge warn">Expiring soon</span>'
+    : u.state === "expired" ? '<span class="badge bad">Expired</span>'
+    : '<span class="badge">No wallet</span>';
+  const walletRows = u.wallets.length
+    ? u.wallets
+        .map((w) => {
+          let st = "No expiry";
+          if (w.pat_expires_at) {
+            const days = Math.ceil((w.pat_expires_at - now) / DAY_MS);
+            st = days < 0 ? '<span class="bad">expired</span>' : days <= 7 ? `<span class="warn">${days}d left</span>` : `${days}d left`;
+          }
+          return `<div class="kv"><span>Wallet ${esc(shortAddr(w.address))}</span><span>${st} · ${w.alerts} alert${w.alerts === 1 ? "" : "s"}</span></div>`;
+        })
+        .join("")
+    : '<div class="kv"><span>Wallet</span><span class="muted">none connected</span></div>';
+  const by = a.byContext || {};
+  const split = [1, 0, 2].filter((c) => by[c]).map((c) => `${CONTEXT_NAMES[c]} ${by[c]}`).join(" · ") || "—";
+  const install = a.lastInstall === "account" ? "Own account (user install)" : a.lastInstall === "server" ? "Server install" : "—";
+  const search = [display, u.id, ...u.wallets.map((w) => w.address)].join(" ").toLowerCase();
+  const whereBadge = u.where.kind === "dm" ? "badge ok" : "badge";
+  return `<div class="user" data-kind="${u.where.kind}" data-state="${u.state}" data-search="${esc(search)}">
+<div class="top"><div><div class="name">${esc(display)}</div><div class="id">${esc(u.id)}</div></div>${badge}</div>
+<div class="rows">
+<div class="kv"><span>Last used from</span><span><span class="${whereBadge}">${esc(u.where.text)}</span></span></div>
+<div class="kv"><span>Installed as</span><span>${esc(install)}</span></div>
+<div class="kv"><span>Where overall</span><span>${esc(split)}</span></div>
+<div class="kv"><span>Last active</span><span>${a.lastSeenAt ? `${esc(ago(a.lastSeenAt))} · /${esc(a.lastCommand)}` : "—"}</span></div>
+<div class="kv"><span>Commands run</span><span>${a.commands || 0}${a.firstSeenAt ? ` · since ${esc(fmtDate(a.firstSeenAt))}` : ""}</span></div>
+${walletRows}
+</div></div>`;
+}
+
+async function renderDashboard(client) {
+  const snap = getAdminSnapshot();
+  await resolveNames(client, snap);
+  const now = Date.now();
+  const sched = getSchedulerStatus();
+  const users = buildUsers(snap);
+  const ready = !!client?.isReady?.();
+  const guilds = ready ? [...client.guilds.cache.values()] : [];
+  const expired = snap.wallets.filter((w) => w.pat_expires_at && w.pat_expires_at < now).length;
+  const soon = snap.wallets.filter((w) => w.pat_expires_at && w.pat_expires_at >= now && w.pat_expires_at - now <= 7 * DAY_MS).length;
+  const errorsHour = recent.filter((r) => r.level === "error" && r.t > now - 3600000).length;
+  const walletUsers = users.filter((u) => u.wallets.length).length;
+
+  const count = (fn) => users.filter(fn).length;
+  const inDm = count((u) => u.where.kind === "dm");
+  const inServer = count((u) => u.where.kind === "server");
+  const inGroup = count((u) => u.where.kind === "group");
+  const accountInstalls = count((u) => u.a.lastInstall === "account");
+  const serverInstalls = count((u) => u.a.lastInstall === "server");
+  const noActivity = count((u) => u.where.kind === "none");
+
+  // Health banner
+  const issues = [];
+  if (!ready) issues.push(["bad", "The Discord bot is not connected."]);
+  if (!process.env.PUBLIC_BASE_URL) issues.push(["bad", "PUBLIC_BASE_URL is not set, so /connect links will not work."]);
+  if (sched.lastError) issues.push(["warn", `The last eligibility check failed: ${sched.lastError}`]);
+  if (process.uptime() > 1200 && !sched.running && (!sched.lastFinishedAt || now - sched.lastFinishedAt > 20 * 60000))
+    issues.push(["warn", "No eligibility check has finished in the last 20 minutes."]);
+  if (expired) issues.push(["warn", `${expired} wallet connection(s) have expired.`]);
+  if (soon) issues.push(["warn", `${soon} wallet connection(s) expire within 7 days.`]);
+  if (errorsHour) issues.push(["warn", `${errorsHour} error(s) logged in the last hour.`]);
+  const level = issues.some((i) => i[0] === "bad") ? "bad" : issues.length ? "warn" : "ok";
+  const banner = `<div class="banner ${level}"><b>${level === "ok" ? "All systems normal" : level === "bad" ? "Needs attention now" : "A few things to look at"}</b>${
+    issues.length ? `<ul>${issues.map((i) => `<li>${esc(i[1])}</li>`).join("")}</ul>` : ""
+  }</div>`;
+
+  const commands = Object.entries(snap.commandStats).sort((a, b) => b[1] - a[1]).map(([c, n]) => `<tr><td>/${esc(c)}</td><td>${n}</td></tr>`);
+  const feed = snap.recentUsage.slice(0, 15).map((e) => {
+    const a = snap.userActivity[e.userId] || {};
+    const place = e.context === 1 ? "DM" : e.context === 2 ? "Group chat" : e.guildName ? `Server: ${e.guildName}` : "Server";
+    return `<tr><td>${esc(ago(e.t))}</td><td>${esc(a.username ? "@" + a.username : e.userId)}</td><td>/${esc(e.command)}</td><td>${esc(place)}</td></tr>`;
+  });
+  const guildRows = guilds
+    .sort((a, b) => b.memberCount - a.memberCount)
+    .map((g) => `<tr><td>${esc(g.name)}</td><td>${g.memberCount ?? "?"}</td><td class="muted">${esc(g.id)}</td></tr>`);
+  const trackedRows = snap.tracked.map((t) => `<tr><td>${esc(t.slug)}</td><td>${esc(t.by)}</td><td>${esc(fmtDate(t.addedAt))}</td></tr>`);
+  const discoveredRows = snap.discovered.map((d) => `<tr><td>${esc(d.name)}</td><td class="muted">${esc(d.slug)}</td><td>${esc(d.expiresAt ? fmtDate(d.expiresAt) : "—")}</td></tr>`);
+  const kindRows = Object.entries(snap.notifications.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `<tr><td>${esc(k)}</td><td>${n}</td></tr>`);
+  const problemRows = [...recent].reverse().map(
+    (r) => `<tr><td>${esc(ago(r.t))}</td><td class="${r.level === "error" ? "bad" : "warn"}">${esc(r.level)}</td><td class="msg">${esc(r.text)}</td></tr>`
+  );
+
+  const yes = (v) => (v ? '<span class="ok">set</span>' : '<span class="bad">not set</span>');
+  const settings = kv([
+    ["Timezone", esc(TIMEZONE)],
+    ["Storage", esc(snap.storage)],
+    ["Data size", `${snap.dataKb} KB`],
+    ["Connection lasts", `${esc(process.env.PAT_EXPIRES_IN_DAYS || 90)} days`],
+    ["Public stages excluded", process.env.EXCLUDE_PUBLIC_STAGES === "false" ? "No" : "Yes"],
+    ["Checks at once", esc(process.env.CONCURRENCY || 4)],
+    ["Keep-alive pings", process.env.KEEP_ALIVE === "false" ? "Off" : "On"],
+    ["PUBLIC_BASE_URL", process.env.PUBLIC_BASE_URL ? esc(process.env.PUBLIC_BASE_URL) : yes(false)],
+    ["OWNER_ID", yes(process.env.OWNER_ID)],
+    ["MONGODB_URI", yes(process.env.MONGODB_URI)],
+  ]);
+
+  const script = `<script>(function(){var f='all',q='';var cards=[].slice.call(document.querySelectorAll('.user'));var chips=[].slice.call(document.querySelectorAll('.chips button'));
+function apply(){var n=0;cards.forEach(function(c){var ok=(f==='all'||c.dataset.kind===f||c.dataset.state===f||(f==='attention'&&(c.dataset.state==='expiring'||c.dataset.state==='expired')))&&(!q||c.dataset.search.indexOf(q)>-1);c.style.display=ok?'':'none';if(ok)n++;});document.getElementById('shown').textContent=n;}
+chips.forEach(function(b){b.onclick=function(){f=b.dataset.f;chips.forEach(function(x){x.classList.toggle('on',x===b)});apply();};});
+document.getElementById('q').oninput=function(e){q=e.target.value.toLowerCase().trim();apply();};})();</script>`;
 
   return shell(
     "Vexora admin",
     `<h1>Vexora admin</h1>
-<p class="sub">Times in ${esc(TIMEZONE)} · <a href="/admin">Refresh</a> · <a href="/admin/logout">Log out</a></p>
+<p class="sub">${esc(ready ? client.user.tag : "bot offline")} · times in ${esc(TIMEZONE)} · <a href="/admin">Refresh</a> · <a href="/admin/logout">Log out</a></p>
+${banner}
 <div class="grid">
-${stat(running ? "Running" : "Idle", "Eligibility check", running ? "ok" : "")}
-${stat(users, "Users with a wallet")}
-${stat(wallets.length, "Connected wallets")}
-${stat(soon, "Expiring within 7 days", soon ? "bad" : "")}
-${stat(expired, "Expired connections", expired ? "bad" : "")}
-${stat(snap.pendingConnects, "Open connect links")}
-${stat(snap.trackedDrops, "Tracked drops")}
-${stat(snap.discoveredDrops, "Watcher finds")}
-${stat(snap.notificationsTotal, "Notifications sent")}
-${stat(snap.storage, "Storage")}
-${stat(fmtDuration(process.uptime()), "Bot uptime")}
-${stat(snap.watcherLastSweepDoneAt ? fmtDate(snap.watcherLastSweepDoneAt) : "not yet", "Last watcher sweep")}
+${tile(ready ? "Online" : "Offline", "Discord bot", ready ? "ok" : "bad")}
+${tile(sched.running ? "Running" : "Idle", "Eligibility check", sched.running ? "ok" : "")}
+${tile(users.length, "People seen")}
+${tile(walletUsers, "With a wallet")}
+${tile(snap.notifications.last24h, "Alerts, last 24h")}
+${tile(soon + expired, "Need renewing", soon + expired ? "warn" : "")}
+${tile(guilds.length, "Servers")}
+${tile(fmtDuration(process.uptime()), "Uptime")}
 </div>
-<h2>Connected wallets</h2>
-<div class="wrap">${userRows ? `<table><tr><th>Discord ID</th><th>Wallet</th><th>Connected</th><th>Expires</th><th>Status</th></tr>${userRows}</table>` : '<div class="empty">No wallets connected yet.</div>'}</div>
+
+<h2>Eligibility checks</h2>
+${kv([
+  ["Right now", sched.running ? '<span class="ok">Running</span>' : "Idle"],
+  ["Last run", sched.lastStartedAt ? `${esc(sched.lastMode)} · ${esc(ago(sched.lastStartedAt))}` : "None since the bot started"],
+  ["Took", sched.lastDurationMs != null ? `${(sched.lastDurationMs / 1000).toFixed(1)}s` : "—"],
+  ["Last error", sched.lastError ? `<span class="bad">${esc(sched.lastError)}</span>` : "None"],
+  ["Runs skipped (one already running)", sched.skippedCount],
+  ["Schedule", "Reminders every 5 min · summary at midnight"],
+])}
+
+<h2>How people use the bot</h2>
+<p class="note">Based on each person's most recent command. Tracking started when this page was added, so older users appear after they next use the bot.</p>
+<div class="grid">
+${tile(inDm, "Last used in a DM")}
+${tile(inServer, "Last used in a server")}
+${tile(inGroup, "Last used in a group chat")}
+${tile(accountInstalls, "Installed to own account")}
+${tile(serverInstalls, "Used via a server install")}
+${tile(noActivity, "No activity recorded")}
+${tile(snap.usageLast24h, "Commands, last 24h")}
+${tile(snap.pendingConnects, "Open connect links")}
+</div>
+
+<h2>People <span class="muted">(<span id="shown">${users.length}</span> of ${users.length})</span></h2>
+<div class="bar"><input id="q" type="search" placeholder="Search name, ID or wallet"></div>
+<div class="chips"><button class="on" data-f="all">All</button><button data-f="dm">DM</button><button data-f="server">Server</button><button data-f="group">Group chat</button><button data-f="attention">Needs renewing</button><button data-f="nowallet">No wallet</button></div>
+${users.length ? users.map(userCard).join("") : '<div class="panel"><div class="empty">Nobody has used the bot yet.</div></div>'}
+
+<h2>Recent activity</h2>
+${table(["When", "Who", "Command", "From"], feed, "No commands recorded yet.")}
+
+<h2>Command usage</h2>
+${table(["Command", "Times used"], commands, "No commands recorded yet.")}
+
+<h2>Servers the bot is in</h2>
+${table(["Server", "Members", "ID"], guildRows, "The bot isn't in any servers.")}
+
+<h2>Alerts sent</h2>
+${kv([["Total", snap.notifications.total], ["Last 24 hours", snap.notifications.last24h]])}
+${kindRows.length ? `<div style="height:8px"></div>${table(["Type", "Count"], kindRows, "")}` : ""}
+
+<h2>Drops being watched</h2>
+<p class="note">Added with /trackdrop (${snap.tracked.length}) and found by the watcher (${snap.discoveredCount}${snap.watcherLastSweepDoneAt ? `, last sweep ${esc(ago(snap.watcherLastSweepDoneAt))}` : ""}).</p>
+${table(["Tracked drop", "Added by", "When"], trackedRows, "No tracked drops.")}
+<div style="height:8px"></div>
+${table(["Watcher find", "Slug", "Stage ends"], discoveredRows, "The watcher hasn't found anything yet.")}
+
+<h2>Settings</h2>
+${settings}
+
 <h2>Recent problems</h2>
-<div class="wrap">${problemRows ? `<table><tr><th>Time</th><th>Level</th><th>Message</th></tr>${problemRows}</table>` : '<div class="empty">Nothing logged since the bot last started.</div>'}</div>`
+${table(["When", "Level", "Message"], problemRows, "Nothing logged since the bot last started.")}
+${script}`
   );
 }
 
-export function mountAdmin(app) {
+export function mountAdmin(app, client) {
   app.use("/admin", (req, res, next) => {
     res.set({
       "Cache-Control": "no-store",
@@ -248,7 +456,7 @@ export function mountAdmin(app) {
     res.redirect(302, "/admin");
   });
 
-  app.get("/admin", (req, res) => {
+  app.get("/admin", async (req, res) => {
     if (!isConfigured()) return res.status(503).type("text").send("Admin page is not configured yet.");
     if (!verify(parseCookies(req).admin_session)) {
       return res
@@ -256,6 +464,11 @@ export function mountAdmin(app) {
         .type("html")
         .send(shell("Vexora admin", `<h1>Vexora admin</h1><p class="sub">Owner only.</p><a class="btn" href="/admin/login">Log in with Discord</a>`));
     }
-    res.type("html").send(renderDashboard());
+    try {
+      res.type("html").send(await renderDashboard(client));
+    } catch (err) {
+      console.error("Admin page failed to render:", err.message);
+      res.status(500).type("text").send("The admin page hit an error. Check the bot logs.");
+    }
   });
 }

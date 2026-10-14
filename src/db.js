@@ -23,6 +23,9 @@ function normalize(data) {
   data.notifications = data.notifications || [];
   data.watchedSlugs = data.watchedSlugs || [];
   data.nextWalletId = data.nextWalletId || 1;
+  data.userActivity = data.userActivity || {}; // per Discord user: names, where and how they use the bot
+  data.commandStats = data.commandStats || {}; // command name -> times used
+  data.usageLog = data.usageLog || []; // the most recent command uses (capped)
   data.watcher = { ...defaultWatcher(), ...(data.watcher || {}) };
   data.watcher.discovered = data.watcher.discovered || {};
   return data;
@@ -273,22 +276,82 @@ export function getDiscoveredDrops() {
   return out;
 }
 
+// --- user activity (feeds the admin page; written every time someone runs a command) ---
+
+export function recordUserActivity({ userId, username, globalName, command, context, guildId, guildName, guildInstall, userInstall }) {
+  const now = Date.now();
+  const rec = state.userActivity[userId] || (state.userActivity[userId] = { firstSeenAt: now, commands: 0, byContext: {} });
+  rec.firstSeenAt = rec.firstSeenAt || now;
+  rec.username = username || rec.username || null;
+  rec.globalName = globalName ?? rec.globalName ?? null;
+  rec.lastSeenAt = now;
+  rec.lastCommand = command;
+  rec.commands = (rec.commands || 0) + 1;
+  rec.lastContext = context; // 0 = server, 1 = DM with the bot, 2 = group chat / private channel
+  rec.lastGuildId = guildId || null;
+  rec.lastGuildName = guildName || null;
+  rec.lastInstall = guildInstall ? "server" : userInstall ? "account" : null;
+  rec.byContext = rec.byContext || {};
+  rec.byContext[context] = (rec.byContext[context] || 0) + 1;
+  state.commandStats[command] = (state.commandStats[command] || 0) + 1;
+  state.usageLog.push({ t: now, userId, command, context, guildName: guildName || null });
+  if (state.usageLog.length > 200) state.usageLog.splice(0, state.usageLog.length - 200);
+  save();
+}
+
+// Names looked up by the admin page for users who have not run a command since tracking began.
+export function setResolvedNames(entries) {
+  let changed = false;
+  for (const e of entries) {
+    const rec = state.userActivity[e.id] || (state.userActivity[e.id] = { firstSeenAt: null, lastSeenAt: null, commands: 0, byContext: {} });
+    if (!rec.username && e.username) {
+      rec.username = e.username;
+      rec.globalName = e.globalName ?? null;
+      changed = true;
+    }
+  }
+  if (changed) save();
+}
+
 // --- admin page (read-only summary; never includes tokens or any encrypted field) ---
 
 export function getAdminSnapshot() {
   const now = Date.now();
+  const DAY = 24 * 60 * 60 * 1000;
+  const alertsByWallet = {};
+  const lastAlertByWallet = {};
+  const kinds = {};
+  let last24h = 0;
+  for (const n of state.notifications) {
+    if (n.sent_at > now - DAY) last24h++;
+    kinds[n.kind] = (kinds[n.kind] || 0) + 1;
+    if (n.drop_slug === "_connection") continue; // expiry warnings are not mint alerts
+    alertsByWallet[n.wallet_id] = (alertsByWallet[n.wallet_id] || 0) + 1;
+    lastAlertByWallet[n.wallet_id] = Math.max(lastAlertByWallet[n.wallet_id] || 0, n.sent_at || 0);
+  }
   return {
     wallets: state.wallets.map((w) => ({
+      id: w.id,
       discord_user_id: w.discord_user_id,
       address: w.address,
       created_at: w.created_at,
       pat_expires_at: w.pat_expires_at ?? null,
+      alerts: alertsByWallet[w.id] || 0,
+      lastAlertAt: lastAlertByWallet[w.id] || null,
     })),
+    userActivity: JSON.parse(JSON.stringify(state.userActivity)),
+    commandStats: { ...state.commandStats },
+    recentUsage: state.usageLog.slice(-25).reverse(),
+    usageLast24h: state.usageLog.filter((u) => u.t > now - DAY).length,
     pendingConnects: state.pendingConnects.filter((p) => p.expires_at > now).length,
-    notificationsTotal: state.notifications.length,
-    trackedDrops: state.watchedSlugs.length,
-    discoveredDrops: Object.keys(state.watcher.discovered).length,
+    notifications: { total: state.notifications.length, last24h, kinds },
+    tracked: state.watchedSlugs.map((w) => ({ slug: w.slug, by: w.discord_user_id, addedAt: w.added_at })),
+    discovered: Object.entries(state.watcher.discovered)
+      .slice(0, 30)
+      .map(([slug, r]) => ({ slug, name: r.name || slug, expiresAt: r.expiresAt || null, addedAt: r.addedAt || null })),
+    discoveredCount: Object.keys(state.watcher.discovered).length,
     watcherLastSweepDoneAt: state.watcher.lastSweepDoneAt || 0,
     storage: mongo.coll ? "MongoDB" : "Local file",
+    dataKb: Math.round(JSON.stringify(state).length / 1024),
   };
 }

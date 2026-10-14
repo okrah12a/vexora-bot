@@ -22,7 +22,7 @@ async function main() {
   await client.login(process.env.DISCORD_BOT_TOKEN);
   console.log(`Discord bot logged in as ${client.user.tag}`);
 
-  startWebServer();
+  startWebServer(client);
   startScheduler(client);
   startWatcher();
 }

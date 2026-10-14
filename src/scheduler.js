@@ -278,6 +278,12 @@ export function isCheckRunning() {
   return isRunning;
 }
 
+// Summary of the most recent run, shown on the admin page.
+const runStatus = { lastStartedAt: null, lastFinishedAt: null, lastDurationMs: null, lastMode: null, lastError: null, skippedCount: 0 };
+export function getSchedulerStatus() {
+  return { running: isRunning, ...runStatus };
+}
+
 // manual: true is for the /checknow command. It lists every eligible mint for today in one
 // DM, even ones the bot already told you about, and doesn't touch the "already notified" record.
 // discordUserId (optional): when given, only that user's wallets are checked. /checknow uses
@@ -285,13 +291,22 @@ export function isCheckRunning() {
 export async function collectEligibleStages(client, { onlyWithinMinutesOf30 = false, manual = false, discordUserId = null } = {}) {
   if (isRunning) {
     console.warn("collectEligibleStages skipped — a previous run is still in progress.");
+    runStatus.skippedCount++;
     return { skipped: true };
   }
   isRunning = true;
+  runStatus.lastStartedAt = Date.now();
+  runStatus.lastMode = manual ? "manual (/checknow)" : onlyWithinMinutesOf30 ? "30-minute reminders" : "midnight summary";
+  runStatus.lastError = null;
   try {
     return await runEligibilityCheck(client, { onlyWithinMinutesOf30, manual, discordUserId });
+  } catch (err) {
+    runStatus.lastError = String(err?.message || err).slice(0, 200);
+    throw err;
   } finally {
     isRunning = false;
+    runStatus.lastFinishedAt = Date.now();
+    runStatus.lastDurationMs = runStatus.lastFinishedAt - runStatus.lastStartedAt;
   }
 }
 
