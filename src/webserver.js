@@ -55,21 +55,33 @@ function hasDifferentWallet(discordUserId, address) {
 }
 const ONE_WALLET_MESSAGE = "You already have a different wallet connected. Run /disconnect in Discord first, then /connect again.";
 
-export function startWebServer() {
+export function startWebServer(client) {
   const app = express();
   app.use(express.json());
 
   // Owner-only admin page (Log in with Discord).
-  mountAdmin(app);
+  mountAdmin(app, client);
 
   // Tiny address for uptime monitors and the keep-alive ping. Reveals nothing.
   app.get("/health", (req, res) => res.type("text").send("ok"));
 
-  // Short, shareable install link: sends visitors to Discord's "Add App" screen for this bot.
+  // Short, shareable install links.
+  // /add        -> installs the bot to the visitor's own account (no server needed).
+  // /add-server -> for server admins who want the bot added to their server.
   app.get("/add", (req, res) => {
     const clientId = process.env.DISCORD_CLIENT_ID;
     if (!clientId) return res.status(500).type("text").send("Install link is not configured yet.");
-    res.redirect(302, `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}`);
+    res.redirect(
+      302,
+      `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&integration_type=1&scope=applications.commands`
+    );
+  });
+  app.get("/add-server", (req, res) => {
+    const clientId = process.env.DISCORD_CLIENT_ID;
+    if (!clientId) return res.status(500).type("text").send("Install link is not configured yet.");
+    let url = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&integration_type=0&scope=bot%20applications.commands`;
+    if (process.env.BOT_PERMISSIONS) url += `&permissions=${encodeURIComponent(process.env.BOT_PERMISSIONS)}`;
+    res.redirect(302, url);
   });
   app.use(express.static(path.join(__dirname, "..", "public")));
 
