@@ -1,6 +1,7 @@
 import express from "express";
 import fetch from "node-fetch";
 import path from "path";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import {
   getPendingConnect,
@@ -11,6 +12,7 @@ import {
 } from "./db.js";
 import { getNonce, buildSiweMessage, completeConnection } from "./openseaAuth.js";
 import { mountAdmin } from "./admin.js";
+import { sendDirectMessage } from "./dm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -53,11 +55,41 @@ function hasDifferentWallet(discordUserId, address) {
   const addr = String(address).toLowerCase();
   return getWalletsForUser(discordUserId).some((w) => w.address !== addr);
 }
+// --- Discord webhook events (tells us when someone installs the app) ---
+// Discord signs every event with your app's public key (Ed25519). Anything that doesn't verify is rejected.
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+function verifyDiscordSignature(req) {
+  try {
+    const publicKey = process.env.DISCORD_PUBLIC_KEY;
+    const signature = req.get("x-signature-ed25519");
+    const timestamp = req.get("x-signature-timestamp");
+    if (!publicKey || !signature || !timestamp || !req.rawBody) return false;
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKey, "hex")]),
+      format: "der",
+      type: "spki",
+    });
+    return crypto.verify(null, Buffer.concat([Buffer.from(timestamp), req.rawBody]), key, Buffer.from(signature, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+const WELCOME_MESSAGE =
+  "👋 Thanks for adding Vexora!\n\n" +
+  "I check OpenSea drops and tell you which ones you're eligible to mint today.\n" +
+  "1. Run `/connect` and sign in with your wallet (I never see your private key).\n" +
+  "2. Run `/checknow` to see today's eligible mints.\n\n" +
+  "After that you'll also get a midnight summary and a reminder 30 minutes before each mint.";
+
+const welcomed = new Set(); // Discord can deliver an event twice; this avoids a double welcome
+
 const ONE_WALLET_MESSAGE = "You already have a different wallet connected. Run /disconnect in Discord first, then /connect again.";
 
 export function startWebServer(client) {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
   // Owner-only admin page (Log in with Discord).
   mountAdmin(app, client);
@@ -83,6 +115,26 @@ export function startWebServer(client) {
     if (process.env.BOT_PERMISSIONS) url += `&permissions=${encodeURIComponent(process.env.BOT_PERMISSIONS)}`;
     res.redirect(302, url);
   });
+  // Discord posts here when someone installs the app (set this address as the Events URL in the Developer Portal).
+  app.post("/discord/events", (req, res) => {
+    if (!process.env.DISCORD_PUBLIC_KEY) return res.status(503).type("text").send("Events are not configured yet.");
+    if (!verifyDiscordSignature(req)) return res.status(401).type("text").send("Invalid request signature");
+    res.status(204).end(); // answer right away; do the work afterwards
+
+    const body = req.body || {};
+    if (body.type !== 1) return; // type 0 is Discord's PING, which only needs the 204 above
+    const event = body.event || {};
+    if (event.type !== "APPLICATION_AUTHORIZED") return;
+    const data = event.data || {};
+    const userId = data.user?.id;
+    if (data.integration_type !== 1 || !userId || !client) return; // welcome only people who installed it to their own account
+    if (welcomed.has(userId)) return;
+    welcomed.add(userId);
+    sendDirectMessage(client, userId, WELCOME_MESSAGE)
+      .then(() => console.log(`Welcome DM sent to new user ${userId}.`))
+      .catch((err) => console.warn(`Welcome DM to ${userId} failed:`, err.message));
+  });
+
   app.use(express.static(path.join(__dirname, "..", "public")));
 
   // Serves the connect page itself; the page reads the token from the URL client-side.
