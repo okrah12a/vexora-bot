@@ -10,6 +10,7 @@ import {
   getWalletsForUser,
 } from "./db.js";
 import { getNonce, buildSiweMessage, completeConnection } from "./openseaAuth.js";
+import { mountAdmin } from "./admin.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -57,6 +58,9 @@ const ONE_WALLET_MESSAGE = "You already have a different wallet connected. Run /
 export function startWebServer() {
   const app = express();
   app.use(express.json());
+
+  // Owner-only admin page (Log in with Discord).
+  mountAdmin(app);
 
   // Tiny address for uptime monitors and the keep-alive ping. Reveals nothing.
   app.get("/health", (req, res) => res.type("text").send("ok"));

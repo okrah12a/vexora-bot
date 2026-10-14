@@ -272,3 +272,23 @@ export function getDiscoveredDrops() {
   if (pruned) save();
   return out;
 }
+
+// --- admin page (read-only summary; never includes tokens or any encrypted field) ---
+
+export function getAdminSnapshot() {
+  const now = Date.now();
+  return {
+    wallets: state.wallets.map((w) => ({
+      discord_user_id: w.discord_user_id,
+      address: w.address,
+      created_at: w.created_at,
+      pat_expires_at: w.pat_expires_at ?? null,
+    })),
+    pendingConnects: state.pendingConnects.filter((p) => p.expires_at > now).length,
+    notificationsTotal: state.notifications.length,
+    trackedDrops: state.watchedSlugs.length,
+    discoveredDrops: Object.keys(state.watcher.discovered).length,
+    watcherLastSweepDoneAt: state.watcher.lastSweepDoneAt || 0,
+    storage: mongo.coll ? "MongoDB" : "Local file",
+  };
+}
