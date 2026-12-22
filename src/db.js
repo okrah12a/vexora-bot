@@ -24,6 +24,9 @@ function normalize(data) {
   data.watchedSlugs = data.watchedSlugs || [];
   data.nextWalletId = data.nextWalletId || 1;
   data.userActivity = data.userActivity || {}; // per Discord user: names, where and how they use the bot
+  data.alertsPaused = !!data.alertsPaused; // admin kill switch for automatic mint alerts
+  data.hiddenSlugs = data.hiddenSlugs || []; // drops the admin has blocked from all results
+  data.dmFailures = data.dmFailures || []; // latest failed DMs, shown on the admin page
   data.commandStats = data.commandStats || {}; // command name -> times used
   data.usageLog = data.usageLog || []; // the most recent command uses (capped)
   data.watcher = { ...defaultWatcher(), ...(data.watcher || {}) };
@@ -199,6 +202,24 @@ export function hasNotified({ walletId, dropSlug, stageId, kind }) {
 export function markNotified({ walletId, dropSlug, stageId, kind }) {
   if (hasNotified({ walletId, dropSlug, stageId, kind })) return;
   state.notifications.push({ wallet_id: walletId, drop_slug: dropSlug, stage_id: stageId, kind, sent_at: Date.now() });
+  pruneNotifications();
+  save();
+}
+
+// Keeps the saved state small. Connection warnings stay while their expiry date is still current,
+// otherwise an "expired" warning would be sent again.
+const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+function pruneNotifications() {
+  const cutoff = Date.now() - KEEP_MS;
+  state.notifications = state.notifications.filter(
+    (n) => n.sent_at > cutoff ||
+      (n.drop_slug === "_connection" && state.wallets.some((w) => w.id === n.wallet_id && String(w.pat_expires_at) === n.stage_id))
+  );
+}
+
+export function recordDmFailure(userId, reason) {
+  state.dmFailures.push({ t: Date.now(), userId, reason: String(reason).slice(0, 200) });
+  if (state.dmFailures.length > 50) state.dmFailures.splice(0, state.dmFailures.length - 50);
   save();
 }
 
@@ -313,6 +334,24 @@ export function setResolvedNames(entries) {
   if (changed) save();
 }
 
+// --- admin controls ---
+export const isPaused = () => state.alertsPaused;
+export function setPaused(value) {
+  state.alertsPaused = !!value;
+  save();
+}
+export const isHidden = (slug) => state.hiddenSlugs.includes(String(slug || "").toLowerCase());
+export function setHidden(slug, hidden) {
+  const s = slug.trim().toLowerCase();
+  state.hiddenSlugs = state.hiddenSlugs.filter((x) => x !== s);
+  if (hidden) state.hiddenSlugs.push(s);
+  save();
+}
+export function removeTrackedSlugForEveryone(slug) {
+  state.watchedSlugs = state.watchedSlugs.filter((w) => w.slug !== slug.trim().toLowerCase());
+  save();
+}
+
 // --- admin page (read-only summary; never includes tokens or any encrypted field) ---
 
 export function getAdminSnapshot() {
@@ -330,6 +369,9 @@ export function getAdminSnapshot() {
     lastAlertByWallet[n.wallet_id] = Math.max(lastAlertByWallet[n.wallet_id] || 0, n.sent_at || 0);
   }
   return {
+    alertsPaused: state.alertsPaused,
+    hidden: [...state.hiddenSlugs],
+    dmFailures: [...state.dmFailures].reverse(),
     wallets: state.wallets.map((w) => ({
       id: w.id,
       discord_user_id: w.discord_user_id,

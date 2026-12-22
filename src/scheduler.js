@@ -6,6 +6,8 @@ import {
   markNotified,
   getTrackedDrops,
   getDiscoveredDrops,
+  isPaused,
+  isHidden,
 } from "./db.js";
 import { refreshJwtFromPat } from "./openseaAuth.js";
 import { listAllCandidateDrops, getDropEligibility, getDropBySlug, sleep } from "./openseaDrops.js";
@@ -266,7 +268,7 @@ async function getCombinedDrops() {
   }
   if (discoveredCount > 0) console.log(`Added ${discoveredCount} drop(s) found by the watcher that OpenSea's lists don't show.`);
 
-  return [...bySlug.values()];
+  return [...bySlug.values()].filter((d) => !isHidden(d.collection_slug ?? d.slug));
 }
 
 // Prevents two runs from overlapping — if a previous run is still in progress when the next
@@ -289,6 +291,7 @@ export function getSchedulerStatus() {
 // discordUserId (optional): when given, only that user's wallets are checked. /checknow uses
 // this so each person only triggers a check of their own wallets.
 export async function collectEligibleStages(client, { onlyWithinMinutesOf30 = false, manual = false, discordUserId = null } = {}) {
+  if (!manual && isPaused()) return { paused: true };
   if (isRunning) {
     console.warn("collectEligibleStages skipped — a previous run is still in progress.");
     runStatus.skippedCount++;
@@ -483,6 +486,7 @@ async function runEligibilityCheck(client, { onlyWithinMinutesOf30 = false, manu
 
         const kind = onlyWithinMinutesOf30 ? "reminder" : "midnight";
         const stageId = stage.stage_uuid;
+        if (isPaused() || isHidden(slug)) continue; // switched off from the admin page mid-run
         if (hasNotified({ walletId: wallet.id, dropSlug: slug, stageId, kind })) continue;
 
         const when = new Date(startTime).toUTCString();
@@ -587,7 +591,7 @@ async function runEligibilityCheck(client, { onlyWithinMinutesOf30 = false, manu
           break;
         }
       }
-    } else if (!onlyWithinMinutesOf30 && eligibleTodayCount === 0) {
+    } else if (!onlyWithinMinutesOf30 && eligibleTodayCount === 0 && !isPaused()) {
       // Midnight summary: always reply, even when nothing qualifies, so silence never has to be
       // guessed at. Skipped for the 5-minute reminder runs, which would otherwise send this
       // every 5 minutes.

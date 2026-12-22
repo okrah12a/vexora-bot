@@ -1,11 +1,12 @@
 import crypto from "crypto";
 import util from "util";
 import fetch from "node-fetch";
-import { getAdminSnapshot, setResolvedNames } from "./db.js";
+import express from "express";
+import { getAdminSnapshot, setResolvedNames, addTrackedDrop, removeTrackedSlugForEveryone, setHidden, setPaused } from "./db.js";
 import { getSchedulerStatus } from "./scheduler.js";
 
-// Owner-only admin page at /admin. Login is "Log in with Discord"; only the Discord account
-// whose ID equals OWNER_ID gets in. Read-only: it never shows or touches anyone's OpenSea tokens.
+// Owner-only admin page at /admin (can pause alerts and manage drops). Login is "Log in with Discord"; only the Discord account
+// whose ID equals OWNER_ID gets in. It never shows or touches anyone's OpenSea tokens.
 
 const TIMEZONE = process.env.TIMEZONE || "UTC";
 const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -55,6 +56,9 @@ function verify(token) {
     return null;
   }
 }
+
+// Each form carries a token tied to the login cookie, so other sites can't submit it.
+const csrfFor = (session) => crypto.createHmac("sha256", SECRET).update(`csrf:${session}`).digest("base64url");
 
 function isConfigured() {
   return !!(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET && process.env.OWNER_ID && process.env.ENCRYPTION_KEY);
@@ -141,6 +145,10 @@ td.msg{white-space:normal;word-break:break-word;font:.78rem ui-monospace,Menlo,m
 .badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:.76rem;font-weight:600;background:var(--soft);border:1px solid var(--line);white-space:nowrap}
 .badge.ok{color:var(--ok)}.badge.warn{color:var(--warn)}.badge.bad{color:var(--bad)}
 .user .rows{margin-top:8px;border-top:1px solid var(--line);padding-top:4px}
+nav{position:sticky;top:0;z-index:5;display:flex;gap:4px;overflow-x:auto;background:var(--bg);padding:8px 0;margin:0 0 12px;border-bottom:1px solid var(--line)}
+nav a{padding:7px 12px;border-radius:999px;color:var(--muted);text-decoration:none;font-weight:600;font-size:.88rem;white-space:nowrap}nav a.on{background:var(--accent);color:#fff}
+section[hidden]{display:none}form{display:flex;gap:8px;margin:0 0 10px}td form{display:inline-block;margin:0}td.acts form{margin-right:6px}form input[name=slug]:not([type=hidden]){flex:1;min-width:0;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}button.btn{border:0;font:inherit;font-weight:600;cursor:pointer}td .btn{padding:4px 10px;font-size:.8rem}section h2:first-child{margin-top:8px}
+details.user{padding:0}.user summary{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 14px;cursor:pointer;list-style:none}.user summary::-webkit-details-marker{display:none}.user summary .id{font-family:inherit}.user .rows{margin:0;padding:4px 0}
 .btn{display:inline-block;background:var(--accent);color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600}
 `;
 
@@ -234,19 +242,24 @@ function userCard(u) {
   const install = a.lastInstall === "account" ? "Own account (user install)" : a.lastInstall === "server" ? "Server install" : "—";
   const search = [display, u.id, ...u.wallets.map((w) => w.address)].join(" ").toLowerCase();
   const whereBadge = u.where.kind === "dm" ? "badge ok" : "badge";
-  return `<div class="user" data-kind="${u.where.kind}" data-state="${u.state}" data-search="${esc(search)}">
-<div class="top"><div><div class="name">${esc(display)}</div><div class="id">${esc(u.id)}</div></div>${badge}</div>
+  return `<details class="user" data-kind="${u.where.kind}" data-state="${u.state}" data-search="${esc(search)}">
+<summary><div><div class="name">${esc(display)}</div><div class="id">${a.lastSeenAt ? `Active ${esc(ago(a.lastSeenAt))}` : "No activity yet"} · ${u.wallets.length} wallet${u.wallets.length === 1 ? "" : "s"}</div></div>${badge}</summary>
 <div class="rows">
+<div class="kv"><span>Discord ID</span><span>${esc(u.id)}</span></div>
 <div class="kv"><span>Last used from</span><span><span class="${whereBadge}">${esc(u.where.text)}</span></span></div>
 <div class="kv"><span>Installed as</span><span>${esc(install)}</span></div>
 <div class="kv"><span>Where overall</span><span>${esc(split)}</span></div>
 <div class="kv"><span>Last active</span><span>${a.lastSeenAt ? `${esc(ago(a.lastSeenAt))} · /${esc(a.lastCommand)}` : "—"}</span></div>
 <div class="kv"><span>Commands run</span><span>${a.commands || 0}${a.firstSeenAt ? ` · since ${esc(fmtDate(a.firstSeenAt))}` : ""}</span></div>
 ${walletRows}
-</div></div>`;
+</div></details>`;
 }
 
-async function renderDashboard(client) {
+const form = (csrf, action, fields, label, ask = "") =>
+  `<form method="post" action="/admin/action"${ask ? ` data-ask="${esc(ask)}"` : ""}><input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="action" value="${action}">${fields}<button class="btn">${esc(label)}</button></form>`;
+const slugField = (slug) => `<input type="hidden" name="slug" value="${esc(slug)}">`;
+
+async function renderDashboard(client, csrf) {
   const snap = getAdminSnapshot();
   await resolveNames(client, snap);
   const now = Date.now();
@@ -269,6 +282,7 @@ async function renderDashboard(client) {
 
   // Health banner
   const issues = [];
+  if (snap.alertsPaused) issues.push(["warn", "Mint alerts are paused."]);
   if (!ready) issues.push(["bad", "The Discord bot is not connected."]);
   if (!process.env.PUBLIC_BASE_URL) issues.push(["bad", "PUBLIC_BASE_URL is not set, so /connect links will not work."]);
   if (sched.lastError) issues.push(["warn", `The last eligibility check failed: ${sched.lastError}`]);
@@ -291,8 +305,8 @@ async function renderDashboard(client) {
   const guildRows = guilds
     .sort((a, b) => b.memberCount - a.memberCount)
     .map((g) => `<tr><td>${esc(g.name)}</td><td>${g.memberCount ?? "?"}</td><td class="muted">${esc(g.id)}</td></tr>`);
-  const trackedRows = snap.tracked.map((t) => `<tr><td>${esc(t.slug)}</td><td>${esc(t.by)}</td><td>${esc(fmtDate(t.addedAt))}</td></tr>`);
-  const discoveredRows = snap.discovered.map((d) => `<tr><td>${esc(d.name)}</td><td class="muted">${esc(d.slug)}</td><td>${esc(d.expiresAt ? fmtDate(d.expiresAt) : "—")}</td></tr>`);
+  const trackedRows = snap.tracked.map((t) => `<tr><td>${esc(t.slug)}</td><td>${esc(t.by)}</td><td>${esc(fmtDate(t.addedAt))}</td><td class="acts">${form(csrf, "remove", slugField(t.slug), "Remove", `Stop tracking ${t.slug} for everyone?`)}${form(csrf, "hide", slugField(t.slug), "Hide", `Block alerts for ${t.slug}?`)}</td></tr>`);
+  const discoveredRows = snap.discovered.map((d) => `<tr><td>${esc(d.name)}</td><td class="muted">${esc(d.slug)}</td><td>${esc(d.expiresAt ? fmtDate(d.expiresAt) : "—")}</td><td>${form(csrf, "hide", slugField(d.slug), "Hide", `Block alerts for ${d.slug}?`)}</td></tr>`);
   const kindRows = Object.entries(snap.notifications.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `<tr><td>${esc(k)}</td><td>${n}</td></tr>`);
   const problemRows = [...recent].reverse().map(
     (r) => `<tr><td>${esc(ago(r.t))}</td><td class="${r.level === "error" ? "bad" : "warn"}">${esc(r.level)}</td><td class="msg">${esc(r.text)}</td></tr>`
@@ -312,7 +326,15 @@ async function renderDashboard(client) {
     ["MONGODB_URI", yes(process.env.MONGODB_URI)],
   ]);
 
-  const script = `<script>(function(){var f='all',q='';var cards=[].slice.call(document.querySelectorAll('.user'));var chips=[].slice.call(document.querySelectorAll('.chips button'));
+  const script = `<script>(function(){
+var tabs=[].slice.call(document.querySelectorAll('nav a'));
+function show(){var id=location.hash.slice(1);if(!tabs.some(function(t){return t.hash==='#'+id}))id='overview';
+tabs.forEach(function(t){t.classList.toggle('on',t.hash==='#'+id)});
+[].forEach.call(document.querySelectorAll('section'),function(x){x.hidden=x.dataset.tab!==id});window.scrollTo(0,0);}
+window.addEventListener('hashchange',show);show();
+[].forEach.call(document.querySelectorAll('form[data-ask]'),function(f){f.onsubmit=function(){return confirm(f.dataset.ask)};});
+document.getElementById('refresh').onclick=function(e){e.preventDefault();location.reload();};
+var f='all',q='';var cards=[].slice.call(document.querySelectorAll('.user'));var chips=[].slice.call(document.querySelectorAll('.chips button'));
 function apply(){var n=0;cards.forEach(function(c){var ok=(f==='all'||c.dataset.kind===f||c.dataset.state===f||(f==='attention'&&(c.dataset.state==='expiring'||c.dataset.state==='expired')))&&(!q||c.dataset.search.indexOf(q)>-1);c.style.display=ok?'':'none';if(ok)n++;});document.getElementById('shown').textContent=n;}
 chips.forEach(function(b){b.onclick=function(){f=b.dataset.f;chips.forEach(function(x){x.classList.toggle('on',x===b)});apply();};});
 document.getElementById('q').oninput=function(e){q=e.target.value.toLowerCase().trim();apply();};})();</script>`;
@@ -320,17 +342,16 @@ document.getElementById('q').oninput=function(e){q=e.target.value.toLowerCase().
   return shell(
     "Vexora admin",
     `<h1>Vexora admin</h1>
-<p class="sub">${esc(ready ? client.user.tag : "bot offline")} · times in ${esc(TIMEZONE)} · <a href="/admin">Refresh</a> · <a href="/admin/logout">Log out</a></p>
+<p class="sub">${esc(ready ? client.user.tag : "bot offline")} · times in ${esc(TIMEZONE)} · <a href="/admin" id="refresh">Refresh</a> · <a href="/admin/logout">Log out</a></p>
+<nav><a href="#overview">Overview</a><a href="#users">Users</a><a href="#drops">Drops</a><a href="#logs">Logs</a><a href="#settings">Settings</a></nav>
+<section data-tab="overview">
 ${banner}
+${snap.alertsPaused ? form(csrf, "resume", "", "Resume alerts") : form(csrf, "pause", "", "Pause alerts", "Pause automatic mint alerts for everyone?")}
 <div class="grid">
 ${tile(ready ? "Online" : "Offline", "Discord bot", ready ? "ok" : "bad")}
-${tile(sched.running ? "Running" : "Idle", "Eligibility check", sched.running ? "ok" : "")}
-${tile(users.length, "People seen")}
-${tile(walletUsers, "With a wallet")}
+${tile(sched.lastStartedAt ? ago(sched.lastStartedAt) : "Not yet", "Last eligibility check")}
 ${tile(snap.notifications.last24h, "Alerts, last 24h")}
 ${tile(soon + expired, "Need renewing", soon + expired ? "warn" : "")}
-${tile(guilds.length, "Servers")}
-${tile(fmtDuration(process.uptime()), "Uptime")}
 </div>
 
 <h2>Eligibility checks</h2>
@@ -342,6 +363,24 @@ ${kv([
   ["Runs skipped (one already running)", sched.skippedCount],
   ["Schedule", "Reminders every 5 min · summary at midnight"],
 ])}
+
+<h2>Alerts sent</h2>
+${kv([["Last 30 days", snap.notifications.total], ["Last 24 hours", snap.notifications.last24h]])}
+${kindRows.length ? `<div style="height:8px"></div>${table(["Type", "Count"], kindRows, "")}` : ""}
+</section>
+<section data-tab="users" hidden>
+<h2>People <span class="muted">(<span id="shown">${users.length}</span> of ${users.length})</span></h2>
+<div class="bar"><input id="q" type="search" placeholder="Search name, ID or wallet"></div>
+<div class="chips"><button class="on" data-f="all">All</button><button data-f="dm">DM</button><button data-f="server">Server</button><button data-f="group">Group chat</button><button data-f="attention">Needs renewing</button><button data-f="nowallet">No wallet</button></div>
+${users.length ? users.map(userCard).join("") : '<div class="panel"><div class="empty">Nobody has used the bot yet.</div></div>'}
+
+<h2>Totals</h2>
+<div class="grid">
+${tile(users.length, "People seen")}
+${tile(walletUsers, "With a wallet")}
+${tile(guilds.length, "Servers")}
+${tile(fmtDuration(process.uptime()), "Uptime")}
+</div>
 
 <h2>How people use the bot</h2>
 <p class="note">Based on each person's most recent command. Tracking started when this page was added, so older users appear after they next use the bot.</p>
@@ -356,35 +395,35 @@ ${tile(snap.usageLast24h, "Commands, last 24h")}
 ${tile(snap.pendingConnects, "Open connect links")}
 </div>
 
-<h2>People <span class="muted">(<span id="shown">${users.length}</span> of ${users.length})</span></h2>
-<div class="bar"><input id="q" type="search" placeholder="Search name, ID or wallet"></div>
-<div class="chips"><button class="on" data-f="all">All</button><button data-f="dm">DM</button><button data-f="server">Server</button><button data-f="group">Group chat</button><button data-f="attention">Needs renewing</button><button data-f="nowallet">No wallet</button></div>
-${users.length ? users.map(userCard).join("") : '<div class="panel"><div class="empty">Nobody has used the bot yet.</div></div>'}
+<h2>Servers the bot is in</h2>
+${table(["Server", "Members", "ID"], guildRows, "The bot isn't in any servers.")}
+</section>
+<section data-tab="drops" hidden>
+${form(csrf, "add", '<input name="slug" required placeholder="OpenSea collection slug">', "Track drop")}
+<h2>Hidden drops</h2>
+${table(["Slug", ""], snap.hidden.map((h) => `<tr><td>${esc(h)}</td><td>${form(csrf, "unhide", slugField(h), "Unhide")}</td></tr>`), "Nothing is hidden.")}
+<h2>Drops being watched</h2>
+<p class="note">Added with /trackdrop (${snap.tracked.length}) and found by the watcher (${snap.discoveredCount}${snap.watcherLastSweepDoneAt ? `, last sweep ${esc(ago(snap.watcherLastSweepDoneAt))}` : ""}).</p>
+${table(["Tracked drop", "Added by", "When", ""], trackedRows, "No tracked drops.")}
+<div style="height:8px"></div>
+${table(["Watcher find", "Slug", "Stage ends", ""], discoveredRows, "The watcher hasn't found anything yet.")}
+</section>
+<section data-tab="logs" hidden>
+<h2>Failed DMs</h2>
+${table(["When", "Who", "Reason"], snap.dmFailures.map((f) => `<tr><td>${esc(ago(f.t))}</td><td>${esc(snap.userActivity[f.userId]?.username || f.userId)}</td><td class="msg">${esc(f.reason)}</td></tr>`), "No failed DMs.")}
+<h2>Recent problems</h2>
+${table(["When", "Level", "Message"], problemRows, "Nothing logged since the bot last started.")}
 
 <h2>Recent activity</h2>
 ${table(["When", "Who", "Command", "From"], feed, "No commands recorded yet.")}
 
 <h2>Command usage</h2>
 ${table(["Command", "Times used"], commands, "No commands recorded yet.")}
-
-<h2>Servers the bot is in</h2>
-${table(["Server", "Members", "ID"], guildRows, "The bot isn't in any servers.")}
-
-<h2>Alerts sent</h2>
-${kv([["Total", snap.notifications.total], ["Last 24 hours", snap.notifications.last24h]])}
-${kindRows.length ? `<div style="height:8px"></div>${table(["Type", "Count"], kindRows, "")}` : ""}
-
-<h2>Drops being watched</h2>
-<p class="note">Added with /trackdrop (${snap.tracked.length}) and found by the watcher (${snap.discoveredCount}${snap.watcherLastSweepDoneAt ? `, last sweep ${esc(ago(snap.watcherLastSweepDoneAt))}` : ""}).</p>
-${table(["Tracked drop", "Added by", "When"], trackedRows, "No tracked drops.")}
-<div style="height:8px"></div>
-${table(["Watcher find", "Slug", "Stage ends"], discoveredRows, "The watcher hasn't found anything yet.")}
-
+</section>
+<section data-tab="settings" hidden>
 <h2>Settings</h2>
 ${settings}
-
-<h2>Recent problems</h2>
-${table(["When", "Level", "Message"], problemRows, "Nothing logged since the bot last started.")}
+</section>
 ${script}`
   );
 }
@@ -456,6 +495,28 @@ export function mountAdmin(app, client) {
     res.redirect(302, "/admin");
   });
 
+  app.post("/admin/action", express.urlencoded({ extended: false }), (req, res) => {
+    const session = parseCookies(req).admin_session;
+    const { csrf, action, slug } = req.body || {};
+    if (!verify(session) || csrf !== csrfFor(session)) return res.status(403).type("text").send("Session expired. Open /admin and try again.");
+    if (action === "pause" || action === "resume") {
+      setPaused(action === "pause");
+      console.log(`Admin: alerts ${action}d.`);
+      return res.redirect(303, "/admin#overview");
+    }
+    // Accepts a slug or a pasted OpenSea collection link.
+    const clean = String(slug || "").trim().toLowerCase().replace(/^.*opensea\.io\/collection\//, "").split(/[/?#]/)[0];
+    if (!/^[a-z0-9_-]{1,100}$/.test(clean)) return res.status(400).type("text").send("That doesn't look like a collection slug.");
+    if (action === "add") {
+      addTrackedDrop({ discordUserId: process.env.OWNER_ID, slug: clean });
+      setHidden(clean, false);
+    } else if (action === "remove") removeTrackedSlugForEveryone(clean);
+    else if (action === "hide" || action === "unhide") setHidden(clean, action === "hide");
+    else return res.status(400).type("text").send("Unknown action.");
+    console.log(`Admin: ${action} ${clean}.`);
+    res.redirect(303, "/admin#drops");
+  });
+
   app.get("/admin", async (req, res) => {
     if (!isConfigured()) return res.status(503).type("text").send("Admin page is not configured yet.");
     if (!verify(parseCookies(req).admin_session)) {
@@ -465,7 +526,7 @@ export function mountAdmin(app, client) {
         .send(shell("Vexora admin", `<h1>Vexora admin</h1><p class="sub">Owner only.</p><a class="btn" href="/admin/login">Log in with Discord</a>`));
     }
     try {
-      res.type("html").send(await renderDashboard(client));
+      res.type("html").send(await renderDashboard(client, csrfFor(parseCookies(req).admin_session)));
     } catch (err) {
       console.error("Admin page failed to render:", err.message);
       res.status(500).type("text").send("The admin page hit an error. Check the bot logs.");
